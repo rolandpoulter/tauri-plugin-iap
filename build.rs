@@ -1,5 +1,8 @@
 #[cfg(target_os = "macos")]
-use std::{path::PathBuf, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const COMMANDS: &[&str] = &[
     "register_listener",
@@ -34,6 +37,7 @@ fn main() {
             }
 
             println!("cargo:rerun-if-changed=macos/Sources/IapPlugin.swift");
+            println!("cargo:rerun-if-changed=macos/Sources/bridging-header.h");
 
             swift_bridge_build::parse_bridges(bridges)
                 .write_all_concatenated(swift_bridge_out_dir(), env!("CARGO_PKG_NAME"));
@@ -41,57 +45,72 @@ fn main() {
             compile_swift();
 
             println!("cargo:rustc-link-lib=static=tauri-plugin-iap");
-            println!(
-                "cargo:rustc-link-search={}",
-                swift_library_static_lib_dir()
-                    .to_str()
-                    .expect("Swift library path must be valid UTF-8")
-            );
+            println!("cargo:rustc-link-search=native={}", out_dir().display());
+        }
+    }
+}
+
+/// Compiles the plugin's Swift sources into `OUT_DIR/libtauri-plugin-iap.a`.
+///
+/// This calls the compiler directly instead of `swift build`. The build system
+/// `swift build` uses by default since Xcode 27 puts the library in another
+/// folder and makes the `@_cdecl` functions Rust calls private to it, so the
+/// link fails; the older one is deprecated. The plugin is a single module with
+/// no dependencies, so it needs neither.
+#[cfg(target_os = "macos")]
+fn compile_swift() {
+    let mut sources = Vec::new();
+    collect_swift_sources(&swift_source_dir(), &mut sources);
+    sources.sort();
+
+    let mut cmd = Command::new("xcrun");
+
+    cmd.args(["--sdk", "macosx", "swiftc"])
+        .args(["-emit-library", "-static", "-parse-as-library"])
+        .args(["-module-name", "tauri_plugin_iap"])
+        .args(["-swift-version", "5"])
+        .args(["-target", &swift_target_triple()])
+        .arg("-import-objc-header")
+        .arg(swift_source_dir().join("bridging-header.h"))
+        .arg("-disable-bridging-pch");
+
+    if is_release_build() {
+        cmd.args(["-O", "-whole-module-optimization"]);
+    } else {
+        cmd.args(["-Onone", "-g"]);
+    }
+
+    cmd.arg("-o")
+        .arg(out_dir().join("libtauri-plugin-iap.a"))
+        .args(&sources);
+
+    let status = cmd.status().expect("Failed to run swiftc");
+    assert!(
+        status.success(),
+        "swiftc failed for {} ({status})",
+        swift_target_triple()
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn collect_swift_sources(dir: &Path, sources: &mut Vec<PathBuf>) {
+    let entries = std::fs::read_dir(dir).expect("Swift source folder must be readable");
+    for entry in entries {
+        let path = entry.expect("Swift source folder must be readable").path();
+        if path.is_dir() {
+            collect_swift_sources(&path, sources);
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "swift")
+        {
+            sources.push(path);
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn compile_swift() {
-    let swift_package_dir = manifest_dir().join("macos");
-    let target_triple = swift_target_triple();
-
-    let mut cmd = Command::new("swift");
-
-    cmd.current_dir(&swift_package_dir)
-        .arg("build")
-        .args(["--triple", &target_triple])
-        .args([
-            "-Xswiftc",
-            "-import-objc-header",
-            "-Xswiftc",
-            swift_source_dir()
-                .join("bridging-header.h")
-                .to_str()
-                .expect("Bridging header path must be valid UTF-8"),
-        ]);
-
-    if is_release_build() {
-        cmd.args(["-c", "release"]);
-    }
-
-    let exit_status = cmd
-        .spawn()
-        .expect("Failed to spawn swift build command")
-        .wait_with_output()
-        .expect("Failed to wait for swift build output");
-
-    assert!(
-        exit_status.status.success(),
-        r"
-Swift build failed for target: {}
-Stderr: {}
-Stdout: {}
-",
-        target_triple,
-        String::from_utf8(exit_status.stderr).expect("Stderr must be valid UTF-8"),
-        String::from_utf8(exit_status.stdout).expect("Stdout must be valid UTF-8"),
-    );
+fn out_dir() -> PathBuf {
+    PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR must be set"))
 }
 
 #[cfg(target_os = "macos")]
@@ -142,16 +161,4 @@ fn macos_deployment_target() -> String {
 #[cfg(target_os = "macos")]
 fn swift_target_triple() -> String {
     format!("{}-apple-macosx{}", swift_arch(), macos_deployment_target())
-}
-
-#[cfg(target_os = "macos")]
-fn swift_library_static_lib_dir() -> PathBuf {
-    let debug_or_release = if is_release_build() {
-        "release"
-    } else {
-        "debug"
-    };
-
-    let arch_dir = format!("{}-apple-macosx", swift_arch());
-    manifest_dir().join(format!("macos/.build/{arch_dir}/{debug_or_release}"))
 }
